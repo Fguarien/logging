@@ -1,0 +1,79 @@
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /var/lib/promtail/positions.yaml
+
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+
+scrape_configs:
+  # Docker via socket
+  - job_name: docker
+    docker_sd_configs:
+      - host: unix:///var/run/docker.sock
+        refresh_interval: 30s
+    pipeline_stages:
+      - docker: {}
+    relabel_configs:
+      - source_labels: [__meta_docker_container_name]
+        regex: "/(.*)"
+        target_label: container
+      - source_labels: [__meta_docker_container_label_com_docker_compose_project]
+        target_label: compose_project
+      - source_labels: [__meta_docker_container_label_com_docker_compose_service]
+        target_label: compose_service
+      - source_labels: [__meta_docker_container_label_com_docker_compose_container_number]
+        target_label: compose_number
+      - source_labels: [__meta_docker_container_log_stream]
+        target_label: stream
+      # drop self (avoid feedback loops)
+      - action: drop
+        source_labels: [__meta_docker_container_name]
+        regex: "/(loki|promtail|grafana)$"
+      # read the actual container log file
+      - source_labels: [__meta_docker_container_log_path]
+        target_label: __path__
+      - target_label: job
+        replacement: docker
+
+  # DSM: all *.log at /var/log and one level of subdirs
+  - job_name: dsm
+    static_configs:
+      - targets: [localhost]
+        labels:
+          job: dsm
+          host: synology
+          __path__: /var/log/*.log
+      - targets: [localhost]
+        labels:
+          job: dsm
+          host: synology
+          __path__: /var/log/*/*.log
+    relabel_configs:
+      - source_labels: [__path__]
+        target_label: filename
+
+  # Scripts under /volume1/docker/scripts/
+  - job_name: scripts
+    static_configs:
+      - targets: [localhost]
+        labels:
+          job: scripts
+          __path__: /volume1/docker/scripts/**/*.log
+    # derive "app" label from path
+    relabel_configs:
+      - source_labels: [__path__]
+        regex: ".*/([^/]+)/[^/]+\\.log$"
+        target_label: app
+    pipeline_stages:
+      # group stack traces (first line starts with ISO-like datetime)
+      - multiline:
+          firstline: '^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}'
+          max_wait_time: 3s
+      # extract level=INFO|WARN|ERROR ...
+      - regex:
+          expression: 'level=(?P<level>[A-Za-z]+)'
+      - labels:
+          level:
